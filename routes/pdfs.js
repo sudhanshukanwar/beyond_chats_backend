@@ -1,0 +1,244 @@
+const express = require('express');
+const multer = require('../config/multer');
+const fs = require('fs');
+const path = require('path');
+const db = require('../config/database');
+const { authenticateToken, optionalAuth } = require('../middleware/auth');
+
+const router = express.Router();
+
+// Upload PDF
+router.post('/upload', authenticateToken, multer.single('pdf'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No PDF file uploaded' });
+    }
+
+    const { originalname, filename, path: filePath, size } = req.file;
+
+    // Save PDF info to database
+    const [result] = await db.execute(
+      'INSERT INTO pdfs (user_id, filename, original_name, file_path, file_size) VALUES (?, ?, ?, ?, ?)',
+      [req.user.id, filename, originalname, filePath, size]
+    );
+
+    // Extract text from PDF for chunking (optional, can be disabled if environment lacks DOM APIs)
+    const parseEnabled = (process.env.PDF_PARSE_ENABLED || 'false').toLowerCase() !== 'false';
+    let totalPages = 0;
+    if (parseEnabled) {
+      try {
+        // Lazy require to avoid crashing the process if pdf-parse needs DOM in this environment
+        const pdfParse = require('pdf-parse');
+        const pdfBuffer = fs.readFileSync(filePath);
+        const pdfData = await pdfParse(pdfBuffer);
+        const pages = pdfData.text.split('\f');
+        totalPages = pages.length;
+
+        for (let i = 0; i < pages.length; i++) {
+          const pageText = (pages[i] || '').trim();
+          if (pageText.length > 0) {
+            await db.execute(
+              'INSERT INTO pdf_chunks (pdf_id, page_number, chunk_text, chunk_index) VALUES (?, ?, ?, ?)',
+              [result.insertId, i + 1, pageText, i]
+            );
+          }
+        }
+      } catch (e) {
+        console.warn('PDF parsing disabled or failed; inserting placeholder chunk. Error:', e.message);
+        await db.execute(
+          'INSERT INTO pdf_chunks (pdf_id, page_number, chunk_text, chunk_index) VALUES (?, ?, ?, ?)',
+          [result.insertId, 1, 'Content parsing unavailable in this environment.', 0]
+        );
+        totalPages = 1;
+      }
+    } else {
+      await db.execute(
+        'INSERT INTO pdf_chunks (pdf_id, page_number, chunk_text, chunk_index) VALUES (?, ?, ?, ?)',
+        [result.insertId, 1, 'Content parsing disabled by configuration.', 0]
+      );
+      totalPages = 1;
+    }
+
+    res.status(201).json({
+      message: 'PDF uploaded successfully',
+      pdf: {
+        id: result.insertId,
+        filename: originalname,
+        size: size,
+        pages: totalPages
+      }
+    });
+  } catch (error) {
+    console.error('PDF upload error:', error);
+    
+    // Clean up uploaded file if database operation failed
+    if (req.file && req.file.path) {
+      fs.unlinkSync(req.file.path);
+    }
+    
+    res.status(500).json({ error: 'PDF upload failed' });
+  }
+});
+
+// Get user's PDFs
+router.get('/my-pdfs', authenticateToken, async (req, res) => {
+  try {
+    const [pdfs] = await db.execute(
+      'SELECT id, original_name, file_size, upload_date, is_seeded FROM pdfs WHERE user_id = ? ORDER BY upload_date DESC',
+      [req.user.id]
+    );
+
+    res.json({ pdfs });
+  } catch (error) {
+    console.error('Get PDFs error:', error);
+    res.status(500).json({ error: 'Failed to fetch PDFs' });
+  }
+});
+
+// Get all PDFs (including seeded ones)
+router.get('/all', optionalAuth, async (req, res) => {
+  try {
+    let query = 'SELECT id, original_name, file_size, upload_date, is_seeded FROM pdfs';
+    let params = [];
+
+    if (req.user) {
+      // Include user's PDFs and seeded PDFs
+      query += ' WHERE user_id = ? OR is_seeded = TRUE ORDER BY upload_date DESC';
+      params = [req.user.id];
+    } else {
+      // Only seeded PDFs for non-authenticated users
+      query += ' WHERE is_seeded = TRUE ORDER BY upload_date DESC';
+    }
+
+    const [pdfs] = await db.execute(query, params);
+    res.json({ pdfs });
+  } catch (error) {
+    console.error('Get all PDFs error:', error);
+    res.status(500).json({ error: 'Failed to fetch PDFs' });
+  }
+});
+
+// Get PDF by ID
+router.get('/:id', optionalAuth, async (req, res) => {
+  try {
+    const pdfId = req.params.id;
+    
+    let query = 'SELECT * FROM pdfs WHERE id = ?';
+    let params = [pdfId];
+
+    if (!req.user) {
+      // Non-authenticated users can only access seeded PDFs
+      query += ' AND is_seeded = TRUE';
+    } else {
+      // Authenticated users can access their own PDFs or seeded ones
+      query += ' AND (user_id = ? OR is_seeded = TRUE)';
+      params.push(req.user.id);
+    }
+
+    const [pdfs] = await db.execute(query, params);
+
+    if (pdfs.length === 0) {
+      return res.status(404).json({ error: 'PDF not found' });
+    }
+
+    const pdf = pdfs[0];
+    
+    // Get PDF chunks
+    const [chunks] = await db.execute(
+      'SELECT page_number, chunk_text FROM pdf_chunks WHERE pdf_id = ? ORDER BY page_number, chunk_index',
+      [pdfId]
+    );
+
+    res.json({
+      pdf: {
+        id: pdf.id,
+        original_name: pdf.original_name,
+        file_size: pdf.file_size,
+        upload_date: pdf.upload_date,
+        is_seeded: pdf.is_seeded,
+        pages: chunks
+      }
+    });
+  } catch (error) {
+    console.error('Get PDF error:', error);
+    res.status(500).json({ error: 'Failed to fetch PDF' });
+  }
+});
+
+// Delete PDF
+router.delete('/:id', authenticateToken, async (req, res) => {
+  try {
+    const pdfId = req.params.id;
+
+    // Check if PDF belongs to user
+    const [pdfs] = await db.execute(
+      'SELECT file_path FROM pdfs WHERE id = ? AND user_id = ?',
+      [pdfId, req.user.id]
+    );
+
+    if (pdfs.length === 0) {
+      return res.status(404).json({ error: 'PDF not found' });
+    }
+
+    const pdf = pdfs[0];
+
+    // Delete from database (cascade will handle chunks)
+    await db.execute('DELETE FROM pdfs WHERE id = ?', [pdfId]);
+
+    // Delete file from filesystem
+    if (fs.existsSync(pdf.file_path)) {
+      fs.unlinkSync(pdf.file_path);
+    }
+
+    res.json({ message: 'PDF deleted successfully' });
+  } catch (error) {
+    console.error('Delete PDF error:', error);
+    res.status(500).json({ error: 'Failed to delete PDF' });
+  }
+});
+
+// Serve PDF file
+router.get('/:id/file', optionalAuth, async (req, res) => {
+  try {
+    const pdfId = req.params.id;
+    
+    let query = 'SELECT file_path FROM pdfs WHERE id = ?';
+    let params = [pdfId];
+
+    if (!req.user) {
+      query += ' AND is_seeded = TRUE';
+    } else {
+      query += ' AND (user_id = ? OR is_seeded = TRUE)';
+      params.push(req.user.id);
+    }
+
+    const [pdfs] = await db.execute(query, params);
+
+    if (pdfs.length === 0) {
+      return res.status(404).json({ error: 'PDF not found' });
+    }
+
+    const storedPath = pdfs[0].file_path;
+    // Normalize path to absolute path from project root
+    const absolutePath = path.isAbsolute(storedPath)
+      ? storedPath
+      : path.resolve(path.join(__dirname, '..', storedPath.replace(/\\/g, '/')));
+
+    if (!fs.existsSync(absolutePath)) {
+      return res.status(404).json({ error: 'PDF file not found on disk' });
+    }
+
+    res.set('Content-Type', 'application/pdf');
+    res.sendFile(absolutePath, (err) => {
+      if (err) {
+        console.error('Error sending PDF file:', err);
+        if (!res.headersSent) res.status(500).json({ error: 'Failed to send PDF file' });
+      }
+    });
+  } catch (error) {
+    console.error('Serve PDF error:', error);
+    res.status(500).json({ error: 'Failed to serve PDF' });
+  }
+});
+
+module.exports = router;
