@@ -8,6 +8,9 @@ require('dotenv').config();
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+// ✅ Trust the first proxy (needed for express-rate-limit, Railway, Render, etc.)
+app.set('trust proxy', 1);
+
 // Security middleware
 app.use(helmet());
 
@@ -18,16 +21,10 @@ const limiter = rateLimit({
 });
 app.use(limiter);
 
-// // CORS configuration
-// app.use(cors({
-//   origin: process.env.NODE_ENV === 'production' 
-//     ? ['https://your-frontend-domain.com'] 
-//     : ['http://localhost:3000'],
-//   credentials: true
-// }));
-
+// CORS (allow all)
 app.use(cors({
-  origin: "*",
+  origin: true,
+  credentials: true
 }));
 
 // Logging
@@ -66,7 +63,7 @@ app.use((err, req, res, next) => {
   });
 });
 
-// 404 handler (use handler without wildcard to avoid path-to-regexp issues)
+// 404 handler
 app.use((req, res) => {
   res.status(404).json({ error: 'Route not found' });
 });
