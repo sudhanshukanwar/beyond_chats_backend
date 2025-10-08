@@ -18,12 +18,16 @@ const limiter = rateLimit({
 });
 app.use(limiter);
 
-// CORS configuration
+// // CORS configuration
+// app.use(cors({
+//   origin: process.env.NODE_ENV === 'production' 
+//     ? ['https://your-frontend-domain.com'] 
+//     : ['http://localhost:3000'],
+//   credentials: true
+// }));
+
 app.use(cors({
-  origin: process.env.NODE_ENV === 'production' 
-    ? ['https://your-frontend-domain.com'] 
-    : ['http://localhost:3000'],
-  credentials: true
+  origin: "*",
 }));
 
 // Logging
