@@ -251,28 +251,8 @@ router.get('/:id/file', optionalAuth, async (req, res) => {
 
     const record = pdfs[0];
     if (record.cloudinary_url) {
-      // Stream from Cloudinary to ensure correct headers for inline PDF viewing
-      try {
-        const https = require('https');
-        res.set('Content-Type', 'application/pdf');
-        res.set('Content-Disposition', 'inline');
-        https.get(record.cloudinary_url, (cloudRes) => {
-          if (cloudRes.statusCode && cloudRes.statusCode >= 400) {
-            return res.status(502).json({ error: 'Failed to fetch PDF from Cloudinary' });
-          }
-          // Prefer the upstream content-type if explicitly provided
-          const upstreamType = cloudRes.headers['content-type'];
-          if (upstreamType) res.set('Content-Type', upstreamType);
-          cloudRes.pipe(res);
-        }).on('error', (e) => {
-          console.error('Cloudinary stream error:', e.message);
-          if (!res.headersSent) res.status(502).json({ error: 'Failed to stream PDF' });
-        });
-        return;
-      } catch (e) {
-        console.error('Serve Cloudinary PDF error:', e);
-        return res.status(500).json({ error: 'Failed to serve Cloudinary PDF' });
-      }
+      // Redirect to Cloudinary-hosted file
+      return res.redirect(record.cloudinary_url);
     }
 
     // Fallback to filesystem serving (legacy records)
