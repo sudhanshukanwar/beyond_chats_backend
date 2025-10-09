@@ -4,6 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const db = require('../config/database');
 const { authenticateToken, optionalAuth } = require('../middleware/auth');
+const cloudinary = require('../config/cloudinary');
+const streamifier = require('streamifier');
 
 const router = express.Router();
 
@@ -14,12 +16,42 @@ router.post('/upload', authenticateToken, multer.single('pdf'), async (req, res)
       return res.status(400).json({ error: 'No PDF file uploaded' });
     }
 
-    const { originalname, filename, path: filePath, size } = req.file;
+    const { originalname, buffer, size, mimetype } = req.file;
 
-    // Save PDF info to database
+    // Upload to Cloudinary as raw (pdf)
+    const uploadStream = () => new Promise((resolve, reject) => {
+      const stream = cloudinary.uploader.upload_stream(
+        {
+          folder: 'beyond_chats/pdfs',
+          resource_type: 'raw',
+          public_id: undefined,
+          filename_override: originalname,
+          use_filename: true,
+          unique_filename: true,
+          format: 'pdf'
+        },
+        (error, result) => {
+          if (error) return reject(error);
+          resolve(result);
+        }
+      );
+      streamifier.createReadStream(buffer).pipe(stream);
+    });
+
+    const uploadResult = await uploadStream();
+
+    // Save PDF info to database (store Cloudinary URL and public_id)
     const [result] = await db.execute(
-      'INSERT INTO pdfs (user_id, filename, original_name, file_path, file_size) VALUES (?, ?, ?, ?, ?)',
-      [req.user.id, filename, originalname, filePath, size]
+      'INSERT INTO pdfs (user_id, filename, original_name, file_path, file_size, cloudinary_public_id, cloudinary_url) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [
+        req.user.id,
+        uploadResult.public_id,
+        originalname,
+        uploadResult.secure_url,
+        size,
+        uploadResult.public_id,
+        uploadResult.secure_url
+      ]
     );
 
     // Extract text from PDF for chunking (optional, can be disabled if environment lacks DOM APIs)
@@ -29,8 +61,8 @@ router.post('/upload', authenticateToken, multer.single('pdf'), async (req, res)
       try {
         // Lazy require to avoid crashing the process if pdf-parse needs DOM in this environment
         const pdfParse = require('pdf-parse');
-        const pdfBuffer = fs.readFileSync(filePath);
-        const pdfData = await pdfParse(pdfBuffer);
+        // Use in-memory buffer for parsing
+        const pdfData = await pdfParse(buffer);
         const pages = pdfData.text.split('\f');
         totalPages = pages.length;
 
@@ -70,11 +102,6 @@ router.post('/upload', authenticateToken, multer.single('pdf'), async (req, res)
     });
   } catch (error) {
     console.error('PDF upload error:', error);
-    
-    // Clean up uploaded file if database operation failed
-    if (req.file && req.file.path) {
-      fs.unlinkSync(req.file.path);
-    }
     
     res.status(500).json({ error: 'PDF upload failed' });
   }
@@ -172,7 +199,7 @@ router.delete('/:id', authenticateToken, async (req, res) => {
 
     // Check if PDF belongs to user
     const [pdfs] = await db.execute(
-      'SELECT file_path FROM pdfs WHERE id = ? AND user_id = ?',
+      'SELECT file_path, cloudinary_public_id FROM pdfs WHERE id = ? AND user_id = ?',
       [pdfId, req.user.id]
     );
 
@@ -182,13 +209,17 @@ router.delete('/:id', authenticateToken, async (req, res) => {
 
     const pdf = pdfs[0];
 
+    // Delete from Cloudinary if present
+    if (pdf.cloudinary_public_id) {
+      try {
+        await cloudinary.uploader.destroy(pdf.cloudinary_public_id, { resource_type: 'raw' });
+      } catch (e) {
+        console.warn('Failed to delete Cloudinary asset:', e.message);
+      }
+    }
+
     // Delete from database (cascade will handle chunks)
     await db.execute('DELETE FROM pdfs WHERE id = ?', [pdfId]);
-
-    // Delete file from filesystem
-    if (fs.existsSync(pdf.file_path)) {
-      fs.unlinkSync(pdf.file_path);
-    }
 
     res.json({ message: 'PDF deleted successfully' });
   } catch (error) {
@@ -202,7 +233,7 @@ router.get('/:id/file', optionalAuth, async (req, res) => {
   try {
     const pdfId = req.params.id;
     
-    let query = 'SELECT file_path FROM pdfs WHERE id = ?';
+    let query = 'SELECT file_path, cloudinary_url FROM pdfs WHERE id = ?';
     let params = [pdfId];
 
     if (!req.user) {
@@ -218,8 +249,14 @@ router.get('/:id/file', optionalAuth, async (req, res) => {
       return res.status(404).json({ error: 'PDF not found' });
     }
 
-    const storedPath = pdfs[0].file_path;
-    // Normalize path to absolute path from project root
+    const record = pdfs[0];
+    if (record.cloudinary_url) {
+      // Redirect to Cloudinary-hosted file
+      return res.redirect(record.cloudinary_url);
+    }
+
+    // Fallback to filesystem serving (legacy records)
+    const storedPath = record.file_path;
     const absolutePath = path.isAbsolute(storedPath)
       ? storedPath
       : path.resolve(path.join(__dirname, '..', storedPath.replace(/\\/g, '/')));
