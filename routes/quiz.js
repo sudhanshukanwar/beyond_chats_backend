@@ -262,6 +262,29 @@ router.post('/:id/submit', authenticateToken, async (req, res) => {
     let score = 0;
     const results = [];
 
+    // Helper to normalize various correct answer formats to an index (0-3)
+    const normalizeCorrectIndex = (raw, options = []) => {
+      if (raw === null || raw === undefined) return undefined;
+      if (typeof raw === 'number' && !Number.isNaN(raw)) return raw;
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        // numeric string
+        if (/^\d+$/.test(trimmed)) return parseInt(trimmed, 10);
+        // single letter A-D
+        if (/^[A-Da-d]$/.test(trimmed)) return trimmed.toUpperCase().charCodeAt(0) - 65;
+        // patterns like "A.", "b)", "C-", "Option A"
+        const letterMatch = trimmed.match(/([A-Da-d])(?=[\.|\)\-\s]|$)/);
+        if (letterMatch) return letterMatch[1].toUpperCase().charCodeAt(0) - 65;
+        // match exact option text
+        if (Array.isArray(options) && options.length) {
+          const normalized = (s) => s.replace(/^[A-Da-d][\.|\)\-]\s/, '').trim();
+          const idx = options.findIndex((opt) => normalized(opt) === normalized(trimmed));
+          if (idx !== -1) return idx;
+        }
+      }
+      return undefined;
+    };
+
     questions.forEach((question, index) => {
       const userAnswer = answers[index];
       let isCorrect = false;
@@ -269,24 +292,36 @@ router.post('/:id/submit', authenticateToken, async (req, res) => {
 
       if (question.type === 'MCQ' || (!question.type && question.options)) {
         // Multiple choice question
-        isCorrect = userAnswer === question.correctAnswer;
+        const userIndex = typeof userAnswer === 'string' ? parseInt(userAnswer, 10) : userAnswer;
+        const correctIndex = normalizeCorrectIndex(question.correctAnswer, question.options);
+        isCorrect = userIndex === correctIndex;
         if (isCorrect) score++;
+
+        results.push({
+          questionIndex: index,
+          question: question.question,
+          userAnswerIndex: userIndex,
+          userAnswerText: Array.isArray(question.options) && userIndex != null ? question.options[userIndex] : undefined,
+          correctAnswerIndex: correctIndex,
+          correctAnswerText: Array.isArray(question.options) && correctIndex != null ? question.options[correctIndex] : undefined,
+          isCorrect: isCorrect,
+          explanation: explanation
+        });
       } else {
         // Short or long answer question
         // For now, we'll give partial credit for any answer
         // In a real implementation, you might use AI to evaluate answers
         isCorrect = userAnswer && userAnswer.trim().length > 0;
         if (isCorrect) score++;
+        results.push({
+          questionIndex: index,
+          question: question.question,
+          userAnswer: userAnswer,
+          correctAnswer: question.expectedAnswer,
+          isCorrect: isCorrect,
+          explanation: explanation
+        });
       }
-
-      results.push({
-        questionIndex: index,
-        question: question.question,
-        userAnswer: userAnswer,
-        correctAnswer: question.correctAnswer !== undefined ? question.correctAnswer : question.expectedAnswer,
-        isCorrect: isCorrect,
-        explanation: explanation
-      });
     });
 
     // Save attempt
