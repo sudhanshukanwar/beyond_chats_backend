@@ -1,9 +1,15 @@
 const express = require('express');
 const axios = require('axios');
+const OpenAI = require('openai');
 const db = require('../config/database');
 const { authenticateToken, optionalAuth } = require('../middleware/auth');
 
 const router = express.Router();
+
+// Initialize OpenAI
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY,
+});
 
 // Get YouTube recommendations based on PDF content
 router.get('/recommendations/:pdfId', optionalAuth, async (req, res) => {
@@ -30,18 +36,22 @@ router.get('/recommendations/:pdfId', optionalAuth, async (req, res) => {
 
     const pdfName = pdfs[0].original_name;
 
-    // Get PDF content for keyword extraction
+    // Get PDF content for AI analysis
     const [chunks] = await db.execute(
-      'SELECT chunk_text FROM pdf_chunks WHERE pdf_id = ? LIMIT 5',
+      'SELECT page_number, chunk_text FROM pdf_chunks WHERE pdf_id = ? ORDER BY page_number',
       [pdfId]
     );
 
-    // Extract keywords from PDF content
-    const content = chunks.map(chunk => chunk.chunk_text).join(' ');
-    const keywords = extractKeywords(content, pdfName);
+    if (chunks.length === 0) {
+      return res.status(400).json({ error: 'No content found in PDF' });
+    }
 
-    // Search YouTube for educational videos
-    const searchQuery = keywords.join(' ');
+    // Combine chunks for context (limit to avoid token limits)
+    const pdfContent = chunks.map(chunk => `Page ${chunk.page_number}: ${chunk.chunk_text}`).join('\n\n');
+    const limitedContent = pdfContent.substring(0, 4000); // Limit content to avoid token limits
+
+    // Use OpenAI to analyze content and generate search query
+    const searchQuery = await generateIntelligentSearchQuery(limitedContent, pdfName);
     const youtubeResponse = await searchYouTubeVideos(searchQuery, maxResults);
 
     // Save recommendations to database if user is authenticated
@@ -55,12 +65,12 @@ router.get('/recommendations/:pdfId', optionalAuth, async (req, res) => {
           [
             req.user.id,
             pdfId,
-            video.id,
-            video.title,
-            video.description,
-            video.thumbnail,
-            video.duration,
-            video.relevanceScore
+            video.id || null,
+            video.title || null,
+            video.description || null,
+            video.thumbnail || null,
+            video.duration || null,
+            video.relevanceScore || 0
           ]
         );
       }
@@ -121,8 +131,51 @@ router.get('/search', optionalAuth, async (req, res) => {
   }
 });
 
-// Helper function to extract keywords from content
-function extractKeywords(content, pdfName) {
+// Helper function to generate intelligent search query using OpenAI
+async function generateIntelligentSearchQuery(pdfContent, pdfName) {
+  try {
+    const prompt = `Analyze the following PDF content and generate an intelligent search query for finding relevant educational YouTube videos.
+
+PDF Name: ${pdfName}
+Content: ${pdfContent}
+
+Please generate a search query that:
+1. Captures the main topics and concepts from the content
+2. Uses educational terminology that would find good tutorial videos
+3. Is optimized for YouTube search
+4. Is concise but comprehensive (max 10 words)
+5. Focuses on the most important learning concepts
+
+Respond with ONLY the search query, no additional text or explanation.`;
+
+    const completion = await openai.chat.completions.create({
+      model: "gpt-3.5-turbo",
+      messages: [
+        {
+          role: "system",
+          content: "You are an expert at analyzing educational content and creating effective search queries for finding relevant YouTube videos. Always respond with just the search query."
+        },
+        {
+          role: "user",
+          content: prompt
+        }
+      ],
+      temperature: 0.3,
+      max_tokens: 50
+    });
+
+    const searchQuery = completion.choices[0].message.content.trim();
+    return searchQuery || fallbackKeywordExtraction(pdfContent, pdfName);
+
+  } catch (error) {
+    console.error('OpenAI search query generation error:', error);
+    // Fallback to basic keyword extraction if OpenAI fails
+    return fallbackKeywordExtraction(pdfContent, pdfName);
+  }
+}
+
+// Fallback function for basic keyword extraction (renamed from extractKeywords)
+function fallbackKeywordExtraction(content, pdfName) {
   // Simple keyword extraction - in a real implementation, you might use NLP libraries
   const commonWords = ['the', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'by', 'is', 'are', 'was', 'were', 'be', 'been', 'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'could', 'should', 'may', 'might', 'can', 'this', 'that', 'these', 'those', 'a', 'an'];
   
@@ -149,7 +202,7 @@ function extractKeywords(content, pdfName) {
     .split(/\s+/)
     .filter(word => word.length > 2);
 
-  return [...new Set([...pdfWords, ...keywords])].slice(0, 5);
+  return [...new Set([...pdfWords, ...keywords])].slice(0, 5).join(' ');
 }
 
 // Helper function to search YouTube videos
@@ -180,6 +233,7 @@ async function searchYouTubeVideos(query, maxResults = 10) {
       thumbnail: item.snippet.thumbnails.medium?.url || item.snippet.thumbnails.default?.url,
       channelTitle: item.snippet.channelTitle,
       publishedAt: item.snippet.publishedAt,
+      duration: null, // YouTube search API doesn't provide duration, would need video details API
       relevanceScore: calculateRelevanceScore(item.snippet.title, item.snippet.description, query)
     }));
 
@@ -218,6 +272,7 @@ function generateMockVideos(query, maxResults) {
       thumbnail: 'https://img.youtube.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
       channelTitle: 'Educational Channel',
       publishedAt: '2023-01-01T00:00:00Z',
+      duration: 'PT10M30S',
       relevanceScore: 0.9
     },
     {
@@ -227,6 +282,7 @@ function generateMockVideos(query, maxResults) {
       thumbnail: 'https://img.youtube.com/vi/jNQXAC9IVRw/mqdefault.jpg',
       channelTitle: 'Learn Easy',
       publishedAt: '2023-02-01T00:00:00Z',
+      duration: 'PT8M15S',
       relevanceScore: 0.8
     },
     {
@@ -236,6 +292,7 @@ function generateMockVideos(query, maxResults) {
       thumbnail: 'https://img.youtube.com/vi/M7lc1UVf-VE/mqdefault.jpg',
       channelTitle: 'Advanced Learning',
       publishedAt: '2023-03-01T00:00:00Z',
+      duration: 'PT15M45S',
       relevanceScore: 0.7
     }
   ];
